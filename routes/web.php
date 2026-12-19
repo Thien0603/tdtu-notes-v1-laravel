@@ -33,9 +33,5 @@ Route::middleware(['auth'])->group(function () {
     Route::delete('/notes/{note}/password', [NotePasswordController::class, 'destroy'])->name('notes.password.destroy');
     Route::post('/notes/{note}/unlock', [NotePasswordController::class, 'unlock'])->name('notes.password.unlock');
     Route::delete('/note-images/{id}', [App\Http\Controllers\NoteController::class, 'deleteImage'])->name('note_images.destroy');
-    Route::get('/tao-link-anh', function () {
-        \Illuminate\Support\Facades\Artisan::call('storage:link');
-        return 'Đã xây cầu nối ảnh thành công!';
-    });
 });
 

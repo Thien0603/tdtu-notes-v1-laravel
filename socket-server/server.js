@@ -2,44 +2,64 @@ const express = require('express');
 const app = express();
 const http = require('http').createServer(app);
 
-// 1. Tạo một trang chủ nhỏ để Render nhận diện Server đang "sống"
+// Endpoint kiểm tra sức khỏe để Render nhận diện server đang hoạt động
 app.get('/', (req, res) => {
-    res.send('TDTU Socket Server is Running 100% OK!');
+    res.send('TDTU Socket Server is Running OK!');
 });
 
-// 2. Khởi tạo Socket.io với CORS "mở toang" (Dấu * nghĩa là cho phép tất cả)
-const io = require("socket.io")(http, {
-  cors: {
-    origin: "*", 
-    methods: ["GET", "POST"]
-  }
+// Cho phép giới hạn domain qua biến môi trường ALLOWED_ORIGINS (cách nhau bởi dấu phẩy).
+// Khi chạy local không đặt biến sẽ fallback '*' để tiện kiểm thử.
+const allowedOriginsEnv = (process.env.ALLOWED_ORIGINS || '').trim();
+const corsOrigin = allowedOriginsEnv
+    ? allowedOriginsEnv.split(',').map((item) => item.trim()).filter(Boolean)
+    : '*';
+
+const io = require('socket.io')(http, {
+    cors: {
+        origin: corsOrigin,
+        methods: ['GET', 'POST'],
+    },
 });
+
+function normalizeNoteId(raw) {
+    if (raw === null || raw === undefined) return null;
+    const value = String(raw).trim();
+    if (!value || value.length > 64) return null;
+    return value;
+}
 
 io.on('connection', (socket) => {
-    console.log('Một người dùng đã kết nối');
+    console.log('Một người dùng đã kết nối:', socket.id);
 
     socket.on('join-note', (noteId) => {
-        socket.join(`note_${noteId}`);
-        console.log(`User đã vào phòng: note_${noteId}`);
+        const safeId = normalizeNoteId(noteId);
+        if (!safeId) return;
+        socket.join(`note_${safeId}`);
     });
 
     socket.on('edit-note', (data) => {
-        socket.to(`note_${data.noteId}`).emit('note-updated', data.content);
+        if (!data || typeof data !== 'object') return;
+        const safeId = normalizeNoteId(data.noteId);
+        if (!safeId || typeof data.content !== 'string') return;
+        socket.to(`note_${safeId}`).emit('note-updated', data.content);
     });
 
-    // BẠN THÊM 2 ĐOẠN NÀY VÀO ĐÂY:
-    // 1. Khi có người xóa ảnh
     socket.on('delete-image', (data) => {
-        socket.to(`note_${data.dataNoteId}`).emit('image-deleted', data.imageId);
+        if (!data || typeof data !== 'object') return;
+        const safeId = normalizeNoteId(data.dataNoteId ?? data.noteId);
+        if (!safeId || !data.imageId) return;
+        socket.to(`note_${safeId}`).emit('image-deleted', data.imageId);
     });
 
-    // 2. Khi có người thêm ảnh mới
     socket.on('update-images', (data) => {
-        socket.to(`note_${data.dataNoteId}`).emit('images-updated');
+        if (!data || typeof data !== 'object') return;
+        const safeId = normalizeNoteId(data.dataNoteId ?? data.noteId);
+        if (!safeId) return;
+        socket.to(`note_${safeId}`).emit('images-updated');
     });
 
     socket.on('disconnect', () => {
-        console.log('User disconnected');
+        console.log('User disconnected:', socket.id);
     });
 });
 

@@ -28,7 +28,7 @@
                         @if($note->pivot->role == 'editor')
                             <a href="{{ route('notes.edit', $note->id) }}" class="btn btn-outline-success w-100">Vào Chỉnh Sửa</a>
                         @else
-                            <a href="{{ route('notes.edit', $note->id) }}" class="btn btn-outline-secondary w-100">Xem Nội Dung</a>
+                            <a href="{{ route('notes.show', $note->id) }}" class="btn btn-outline-secondary w-100">Xem Nội Dung</a>
                         @endif
                     </div>
                 </div>

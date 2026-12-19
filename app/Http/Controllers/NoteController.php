@@ -2,59 +2,91 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Support\Facades\Storage;
-use App\Models\Note;
 use App\Models\Label;
-use Illuminate\Support\Facades\Auth;
-
-use App\Http\Controllers\Controller;
+use App\Models\Note;
+use App\Models\NoteImage;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 
 class NoteController extends Controller
 {
+    /**
+     * Lọc HTML cơ bản nhằm giảm thiểu rủi ro Stored XSS từ trình soạn thảo.
+     */
+    private function sanitizeHtml(?string $html): string
+    {
+        if ($html === null || $html === '') {
+            return '';
+        }
+
+        // Gỡ bỏ các thẻ có thể thực thi script hoặc nhúng nội dung nguy hiểm
+        $cleaned = preg_replace(
+            '#<(script|iframe|object|embed|style|link|meta)\b[^>]*>.*?</\1>#is',
+            '',
+            $html
+        );
+        $cleaned = preg_replace(
+            '#<(script|iframe|object|embed|link|meta)\b[^>]*/?>#is',
+            '',
+            (string) $cleaned
+        );
+
+        // Gỡ bỏ thuộc tính sự kiện inline (onerror=, onclick=, onload=...)
+        $cleaned = preg_replace(
+            '/\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i',
+            '',
+            (string) $cleaned
+        );
+
+        // Vô hiệu hóa liên kết javascript: / vbscript:
+        $cleaned = preg_replace(
+            '/(href|src)\s*=\s*(["\'])\s*(?:javascript|vbscript):[^"\']*\2/i',
+            '$1=$2#$2',
+            (string) $cleaned
+        );
+
+        return (string) $cleaned;
+    }
+
     public function index(Request $request)
     {
-        // 1. Lấy danh sách TẤT CẢ các Nhãn để làm Menu lọc
         $labels = Label::where('user_id', Auth::id())->get();
 
-        // 2. Bắt đầu bộ khung truy vấn lấy Ghi chú của User hiện tại
-        $query = Note::with('labels')->where('user_id', Auth::id());
+        // Eager load labels, images, sharedUsers để tránh lỗi N+1 query
+        $query = Note::with(['labels', 'images', 'sharedUsers'])
+            ->where('user_id', Auth::id());
 
-        // 3. Nếu người dùng gõ từ khóa tìm kiếm (Lọc theo chữ)
-        if ($request->has('search') && $request->search != '') {
+        if ($request->filled('search')) {
             $keyword = $request->search;
-            $query->where(function($q) use ($keyword) {
+            $query->where(function ($q) use ($keyword) {
                 $q->where('title', 'like', '%' . $keyword . '%')
                   ->orWhere('content', 'like', '%' . $keyword . '%');
             });
         }
 
-        // 4. Nếu người dùng chọn lọc theo Nhãn
-        if ($request->has('label') && $request->label != '') {
+        if ($request->filled('label')) {
             $labelId = $request->label;
-            $query->whereHas('labels', function($q) use ($labelId) {
+            $query->whereHas('labels', function ($q) use ($labelId) {
                 $q->where('labels.id', $labelId);
             });
         }
 
-        // 5. CHỐT HẠ: Lắp bộ Sắp xếp (Ưu tiên Ghim, sau đó đến Thời gian sửa) và Kéo dữ liệu ra
         $notes = $query->orderByDesc('pinned_at')
                        ->orderByDesc('updated_at')
-                       ->paginate(12)->withQueryString();
-        
+                       ->paginate(12)
+                       ->withQueryString();
+
         return view('notes.index', compact('notes', 'labels'));
     }
 
     public function create()
     {
-        // 1. Tạo ngay 1 ghi chú trống trong Database
         $note = Note::create([
             'user_id' => Auth::id(),
             'title' => 'Ghi chú chưa có tên',
             'content' => '',
         ]);
 
-        // 2. Chuyển thẳng sang trang Sửa (Dùng chung 1 giao diện đúng yêu cầu)
         return redirect()->route('notes.edit', $note->id);
     }
 
@@ -62,16 +94,13 @@ class NoteController extends Controller
     {
         $request->validate([
             'title' => 'required|max:255',
-            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048', // Bắt buộc là file ảnh, tối đa 2MB
+            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:2048',
         ]);
 
         $imagePath = null;
-        // NẾU CÓ ẢNH -> LƯU THẲNG RA PUBLIC
         if ($request->hasFile('image')) {
             $file = $request->file('image');
-            // Tạo tên file không bị trùng
             $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-            // Đưa thẳng vào public/uploads
             $file->move(public_path('uploads'), $filename);
             $imagePath = 'uploads/' . $filename;
         }
@@ -79,7 +108,7 @@ class NoteController extends Controller
         $note = Note::create([
             'user_id' => Auth::id(),
             'title' => $request->title,
-            'content' => $request->content,
+            'content' => $this->sanitizeHtml($request->content),
             'image_path' => $imagePath,
         ]);
 
@@ -91,90 +120,101 @@ class NoteController extends Controller
     }
 
     /**
-     * Display the specified resource.
+     * Chế độ chỉ xem cho chủ sở hữu và người được chia sẻ quyền viewer/editor.
      */
-    public function show(string $id)
+    public function show(Note $note)
     {
-        //
-    }
+        $user = Auth::user();
+        $isOwner = $note->user_id === $user->id;
+        $sharedEntry = $note->sharedUsers()
+            ->where('user_id', $user->id)
+            ->first();
 
-    public function edit(Note $note)
-    {
+        if (!$isOwner && !$sharedEntry) {
+            abort(403, 'Bạn không có quyền xem ghi chú này.');
+        }
+
         if ($note->password) {
             $unlocked = session('unlocked_notes', []);
-            // Nếu ID của ghi chú chưa nằm trong danh sách đã mở khóa -> Chuyển sang trang nhập mật khẩu
-            if (!in_array($note->id, $unlocked)) {
+            if (!in_array($note->id, $unlocked, true)) {
                 return view('notes.unlock', compact('note'));
             }
         }
 
-        // 1. Lấy thông tin User đang đăng nhập
+        $note->load(['labels', 'images', 'user']);
+        $safeContent = $this->sanitizeHtml($note->content);
+        $canEdit = $isOwner || ($sharedEntry && $sharedEntry->pivot->role === 'editor');
+
+        return view('notes.show', compact('note', 'safeContent', 'canEdit'));
+    }
+
+    public function edit(Note $note)
+    {
         $user = Auth::user();
-
-        // 2. Kiểm tra xem User này có phải chủ sở hữu không
         $isOwner = $note->user_id === $user->id;
-
-        // 3. Kiểm tra xem User này có được chia sẻ và có quyền chỉnh sửa không
         $isEditor = $note->sharedUsers()
-                        ->where('user_id', $user->id)
-                        ->where('shared_notes.role', 'editor')
-                        ->exists();
+            ->where('user_id', $user->id)
+            ->where('shared_notes.role', 'editor')
+            ->exists();
 
-        // Nếu không phải chủ và cũng không phải người có quyền sửa thì chặn lại
         if (!$isOwner && !$isEditor) {
             abort(403, 'Bạn không có quyền chỉnh sửa ghi chú này.');
         }
 
-        // Nếu thỏa mãn, lấy danh sách nhãn để hiển thị ra form như bình thường
+        if ($note->password) {
+            $unlocked = session('unlocked_notes', []);
+            if (!in_array($note->id, $unlocked, true)) {
+                return view('notes.unlock', compact('note'));
+            }
+        }
+
         $labels = Label::where('user_id', $user->id)->get();
         return view('notes.edit', compact('note', 'labels'));
     }
 
-    
     public function update(Request $request, Note $note)
     {
-        // 1. Bảo mật: Xác nhận quyền (Chủ sở hữu HOẶC Người được cấp quyền sửa)
         $isOwner = $note->user_id === Auth::id();
         $isEditor = $note->sharedUsers()
-                        ->where('user_id', Auth::id())
-                        ->where('shared_notes.role', 'editor')
-                        ->exists();
+            ->where('user_id', Auth::id())
+            ->where('shared_notes.role', 'editor')
+            ->exists();
 
         if (!$isOwner && !$isEditor) {
             abort(403, 'Bạn không có quyền lưu chỉnh sửa ghi chú này.');
         }
 
-        // 2. Kiểm tra dữ liệu gửi lên (Thêm luật cho file ảnh)
+        // Ngăn chặn gửi PUT trực tiếp để ghi đè ghi chú đang khóa mật khẩu
+        if ($note->password) {
+            $unlocked = session('unlocked_notes', []);
+            if (!in_array($note->id, $unlocked, true)) {
+                abort(403, 'Ghi chú đang được khóa mật khẩu. Vui lòng mở khóa trước khi chỉnh sửa.');
+            }
+        }
+
         $request->validate([
             'title' => 'required|max:255',
-            // ĐỔI 'image' THÀNH 'images.*' ĐỂ KIỂM TRA TỪNG TẤM ẢNH TRONG MẢNG
-            'images.*' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
+            'images.*' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:2048',
         ], [
             'images.*.max' => 'Mỗi ảnh không được vượt quá 2MB.',
-            'images.*.image' => 'File tải lên phải là định dạng hình ảnh.'
+            'images.*.image' => 'File tải lên phải là định dạng hình ảnh.',
         ]);
 
-        // 3. Chuẩn bị mảng dữ liệu để cập nhật
         $updateData = [
             'title' => $request->title,
-            'content' => $request->content,
+            'content' => $this->sanitizeHtml($request->content),
         ];
 
-        // 4. Xử lý upload NHIỀU ảnh
         if ($request->hasFile('images')) {
             foreach ($request->file('images') as $file) {
                 $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
                 $file->move(public_path('uploads'), $filename);
-                // Lưu vào database
                 $note->images()->create(['image_path' => 'uploads/' . $filename]);
             }
         }
 
-        // 5. Cập nhật tất cả vào Database
         $note->update($updateData);
 
-        // ĐÃ SỬA: Chỉ "Chủ sở hữu" (Owner) mới được quyền sửa Nhãn. 
-        // Tài khoản được chia sẻ (Editor) không được chạm vào Nhãn của người khác.
         if ($isOwner) {
             if ($request->has('labels')) {
                 $note->labels()->sync($request->labels);
@@ -183,11 +223,10 @@ class NoteController extends Controller
             }
         }
 
-        // --- NẾU LÀ YÊU CẦU TỪ JAVASCRIPT (AUTO-SAVE), TRẢ VỀ KẾT QUẢ NGẦM ---
         if ($request->ajax() || $request->wantsJson()) {
             return response()->json([
                 'success' => true,
-                'message' => 'Đã lưu tự động lúc ' . now()->format('H:i:s')
+                'message' => 'Đã lưu tự động lúc ' . now()->format('H:i:s'),
             ]);
         }
 
@@ -196,9 +235,25 @@ class NoteController extends Controller
 
     public function destroy(Note $note)
     {
-        // Bảo mật: Chỉ chủ nhân mới được xóa
         if ($note->user_id !== Auth::id()) {
             abort(403);
+        }
+
+        // Dọn dẹp file ảnh vật lý tránh rác ổ đĩa
+        if ($note->image_path) {
+            $legacyPath = public_path($note->image_path);
+            if (is_file($legacyPath)) {
+                @unlink($legacyPath);
+            }
+        }
+
+        foreach ($note->images as $image) {
+            if ($image->image_path) {
+                $fullPath = public_path($image->image_path);
+                if (is_file($fullPath)) {
+                    @unlink($fullPath);
+                }
+            }
         }
 
         $note->delete();
@@ -208,36 +263,33 @@ class NoteController extends Controller
 
     public function togglePin(Note $note)
     {
-        if ($note->user_id !== Auth::id()) abort(403);
-        
-        // Thêm dòng này: Tạm thời tắt chức năng tự động cập nhật thời gian
-        $note->timestamps = false; 
-        
-        // Nếu đang ghim thì gỡ, nếu chưa thì ghim
+        if ($note->user_id !== Auth::id()) {
+            abort(403);
+        }
+
+        $note->timestamps = false;
         $note->update([
-            'pinned_at' => $note->pinned_at ? null : now()
+            'pinned_at' => $note->pinned_at ? null : now(),
         ]);
-        
+
         return back()->with('success', $note->pinned_at ? '📌 Đã ghim ghi chú lên đầu!' : '📍 Đã bỏ ghim ghi chú!');
     }
 
     public function deleteImage($id)
     {
-        $image = \App\Models\NoteImage::findOrFail($id);
+        $image = NoteImage::findOrFail($id);
 
-        // Bảo mật: Đảm bảo ảnh này thuộc về ghi chú của người đang đăng nhập
         if ($image->note->user_id !== Auth::id()) {
             return response()->json(['success' => false], 403);
         }
-        
+
         if ($image->image_path) {
             $fullPath = public_path($image->image_path);
-            if (file_exists($fullPath)) {
-                unlink($fullPath);
+            if (is_file($fullPath)) {
+                @unlink($fullPath);
             }
         }
 
-        // 2. Xóa dữ liệu trong Database
         $image->delete();
 
         return response()->json(['success' => true, 'message' => 'Đã xóa ảnh']);
